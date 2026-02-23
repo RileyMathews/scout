@@ -128,7 +128,7 @@ fn draw_picker(frame: &mut ratatui::Frame, graph: &SchemaGraph, app: &App) {
     frame.render_stateful_widget(list, chunks[2], &mut state);
 
     let footer = Paragraph::new(
-        "Type to search | Alt+J/K move | Alt+O select/open | Alt+P join path | Esc cancel join | Ctrl+C quit",
+        "Type to search | Alt+J/K move | Enter/Ctrl+O open | Alt+P join path | Esc cancel join | Ctrl+C quit",
     )
     .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, chunks[3]);
@@ -389,6 +389,7 @@ enum PickerAction {
 
 fn picker_control_action(key: KeyEvent) -> Option<PickerAction> {
     match key.code {
+        KeyCode::Enter => Some(PickerAction::Open),
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::ALT) => {
             Some(PickerAction::MoveDown)
         }
@@ -396,6 +397,9 @@ fn picker_control_action(key: KeyEvent) -> Option<PickerAction> {
             Some(PickerAction::MoveUp)
         }
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::ALT) => Some(PickerAction::Open),
+        KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(PickerAction::Open)
+        }
         KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::ALT) => {
             Some(PickerAction::StartJoinPath)
         }
@@ -749,7 +753,8 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy_score;
+    use super::{fuzzy_score, picker_control_action, PickerAction};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
     fn fuzzy_score_prefers_exact_over_subsequence() {
@@ -763,5 +768,17 @@ mod tests {
         let prefix = fuzzy_score("user", "user_organizations").unwrap();
         let subseq = fuzzy_score("user", "customers").unwrap();
         assert!(prefix > subseq);
+    }
+
+    #[test]
+    fn picker_control_action_opens_on_enter() {
+        let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_control_action(key), Some(PickerAction::Open));
+    }
+
+    #[test]
+    fn picker_control_action_opens_on_ctrl_o() {
+        let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(picker_control_action(key), Some(PickerAction::Open));
     }
 }
