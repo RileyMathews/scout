@@ -305,7 +305,11 @@ fn normalize_token(token: &str) -> Option<String> {
         t.pop();
     }
 
-    if t.is_empty() { None } else { Some(t) }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
 }
 
 #[cfg(test)]

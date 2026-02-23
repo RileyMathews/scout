@@ -3,35 +3,388 @@ use anyhow::{Context, Result};
 use postgres::{Client, Config, NoTls};
 use std::collections::HashMap;
 use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-pub fn connect(database_url: Option<&str>) -> Result<Client> {
-    if let Some(url) = database_url {
-        return Client::connect(url, NoTls).context("failed to connect using DATABASE_URL");
+pub struct ConnectOptions<'a> {
+    pub host: Option<&'a str>,
+    pub port: Option<u16>,
+    pub username: Option<&'a str>,
+    pub dbname: Option<&'a str>,
+    pub no_password: bool,
+    pub prompt_password: bool,
+}
+
+pub fn connect(options: ConnectOptions<'_>) -> Result<Client> {
+    if let Some(dbname) = options.dbname
+        && looks_like_conninfo(dbname)
+    {
+        return connect_with_conninfo(dbname, &options);
     }
 
-    if let Ok(url) = env::var("DATABASE_URL") {
-        return Client::connect(&url, NoTls).context("failed to connect using DATABASE_URL");
+    let mut params = resolve_connection_params(&options)?;
+
+    if options.prompt_password {
+        params.password = Some(prompt_password(params.username.as_deref())?);
     }
 
-    let host = env::var("PGHOST").unwrap_or_else(|_| "localhost".to_string());
-    let port = env::var("PGPORT")
+    let mut cfg = config_from_params(&params);
+
+    match cfg.connect(NoTls) {
+        Ok(client) => Ok(client),
+        Err(err)
+            if should_retry_with_password(&err)
+                && !options.no_password
+                && !options.prompt_password =>
+        {
+            let password = prompt_password(params.username.as_deref())?;
+            cfg.password(password);
+            cfg.connect(NoTls)
+                .with_context(|| connection_error_context(&params))
+        }
+        Err(err) => Err(err).with_context(|| connection_error_context(&params)),
+    }
+}
+
+fn connect_with_conninfo(conninfo: &str, options: &ConnectOptions<'_>) -> Result<Client> {
+    let mut cfg: Config = conninfo
+        .parse()
+        .with_context(|| format!("failed to parse connection string: {conninfo}"))?;
+
+    if options.prompt_password {
+        let username = options
+            .username
+            .map(str::to_owned)
+            .or_else(|| env_var("PGUSER"))
+            .or_else(|| env_var("USER"));
+        let password = prompt_password(username.as_deref())?;
+        cfg.password(password);
+    }
+
+    match cfg.connect(NoTls) {
+        Ok(client) => Ok(client),
+        Err(err)
+            if should_retry_with_password(&err)
+                && !options.no_password
+                && !options.prompt_password =>
+        {
+            let username = options
+                .username
+                .map(str::to_owned)
+                .or_else(|| env_var("PGUSER"))
+                .or_else(|| env_var("USER"));
+            let password = prompt_password(username.as_deref())?;
+            cfg.password(password);
+            cfg.connect(NoTls)
+                .with_context(|| "failed to connect using provided conninfo".to_string())
+        }
+        Err(err) => Err(err).with_context(|| "failed to connect using provided conninfo".to_string()),
+    }
+}
+
+fn looks_like_conninfo(value: &str) -> bool {
+    value.starts_with("postgres://")
+        || value.starts_with("postgresql://")
+        || value.contains('=')
+}
+
+#[derive(Debug, Clone)]
+struct ConnectionParams {
+    host: Option<String>,
+    hostaddr: Option<String>,
+    port: u16,
+    username: Option<String>,
+    dbname: String,
+    password: Option<String>,
+    options: Option<String>,
+    connect_timeout: Option<Duration>,
+    application_name: Option<String>,
+}
+
+fn resolve_connection_params(options: &ConnectOptions<'_>) -> Result<ConnectionParams> {
+    let env_service = env_var("PGSERVICE");
+    let service = parse_service(env_service.as_deref())?;
+
+    let default_user = env::var("USER")
         .ok()
-        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "postgres".to_string());
+
+    let username = options
+        .username
+        .map(str::to_owned)
+        .or_else(|| service.get("user").cloned())
+        .or_else(|| env_var("PGUSER"))
+        .unwrap_or(default_user);
+
+    let dbname = options
+        .dbname
+        .map(str::to_owned)
+        .or_else(|| service.get("dbname").cloned())
+        .or_else(|| env_var("PGDATABASE"))
+        .unwrap_or_else(|| username.clone());
+
+    let host = options
+        .host
+        .map(str::to_owned)
+        .or_else(|| service.get("host").cloned())
+        .or_else(|| env_var("PGHOST"));
+
+    let hostaddr = service
+        .get("hostaddr")
+        .cloned()
+        .or_else(|| env_var("PGHOSTADDR"));
+
+    let port = options
+        .port
+        .or_else(|| service.get("port").and_then(|v| v.parse::<u16>().ok()))
+        .or_else(|| env_var("PGPORT").and_then(|v| v.parse::<u16>().ok()))
         .unwrap_or(5432);
-    let user = env::var("PGUSER").unwrap_or_else(|_| "postgres".to_string());
-    let password = env::var("PGPASSWORD").unwrap_or_default();
-    let dbname = env::var("PGDATABASE").unwrap_or_else(|_| "postgres".to_string());
 
-    let mut cfg = Config::new();
-    cfg.host(&host)
-        .port(port)
-        .user(&user)
-        .dbname(&dbname)
-        .password(password);
+    let mut password = service
+        .get("password")
+        .cloned()
+        .or_else(|| env_var("PGPASSWORD"));
+    if password.is_none() {
+        password = password_from_pgpass(
+            host.as_deref(),
+            port,
+            &dbname,
+            &username,
+            hostaddr.as_deref(),
+        )?;
+    }
 
-    cfg.connect(NoTls).with_context(|| {
-        format!("failed to connect to postgres at {host}:{port}/{dbname} as {user}")
+    let options_string = service
+        .get("options")
+        .cloned()
+        .or_else(|| env_var("PGOPTIONS"));
+    let application_name = service
+        .get("application_name")
+        .cloned()
+        .or_else(|| env_var("PGAPPNAME"));
+    let connect_timeout = service
+        .get("connect_timeout")
+        .cloned()
+        .or_else(|| env_var("PGCONNECT_TIMEOUT"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs);
+
+    Ok(ConnectionParams {
+        host,
+        hostaddr,
+        port,
+        username: Some(username),
+        dbname,
+        password,
+        options: options_string,
+        connect_timeout,
+        application_name,
     })
+}
+
+fn config_from_params(params: &ConnectionParams) -> Config {
+    let mut cfg = Config::new();
+
+    if let Some(host) = &params.host {
+        cfg.host(host);
+    }
+    if let Some(hostaddr) = &params.hostaddr
+        && let Ok(parsed) = hostaddr.parse::<IpAddr>()
+    {
+        cfg.hostaddr(parsed);
+    }
+    cfg.port(params.port);
+    if let Some(username) = &params.username {
+        cfg.user(username);
+    }
+    cfg.dbname(&params.dbname);
+    if let Some(password) = &params.password {
+        cfg.password(password);
+    }
+    if let Some(options) = &params.options {
+        cfg.options(options);
+    }
+    if let Some(connect_timeout) = params.connect_timeout {
+        cfg.connect_timeout(connect_timeout);
+    }
+    if let Some(application_name) = &params.application_name {
+        cfg.application_name(application_name);
+    }
+
+    cfg
+}
+
+fn connection_error_context(params: &ConnectionParams) -> String {
+    let user = params.username.as_deref().unwrap_or("(default)");
+    let host = params.host.as_deref().unwrap_or("(default)");
+    format!(
+        "failed to connect to postgres at {host}:{}/{} as {user}",
+        params.port, params.dbname
+    )
+}
+
+fn should_retry_with_password(err: &postgres::Error) -> bool {
+    let message = err.to_string().to_ascii_lowercase();
+    message.contains("no password supplied")
+        || message.contains("password authentication failed")
+        || message.contains("fe_sendauth")
+}
+
+fn prompt_password(username: Option<&str>) -> Result<String> {
+    let label = username.unwrap_or("postgres");
+    print!("Password for user {label}: ");
+    io::stdout().flush().context("failed to flush stdout")?;
+    let password = rpassword::read_password().context("failed to read password")?;
+    Ok(password)
+}
+
+fn env_var(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn parse_service(service_name: Option<&str>) -> Result<HashMap<String, String>> {
+    let Some(service_name) = service_name else {
+        return Ok(HashMap::new());
+    };
+
+    let Some(path) = service_file_path() else {
+        return Ok(HashMap::new());
+    };
+
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(_) => return Ok(HashMap::new()),
+    };
+
+    Ok(parse_service_from_contents(&contents, service_name))
+}
+
+fn service_file_path() -> Option<PathBuf> {
+    if let Some(path) = env_var("PGSERVICEFILE") {
+        return Some(PathBuf::from(path));
+    }
+
+    let home = env::var("HOME").ok()?;
+    Some(Path::new(&home).join(".pg_service.conf"))
+}
+
+fn parse_service_from_contents(contents: &str, service_name: &str) -> HashMap<String, String> {
+    let mut current_section = String::new();
+    let mut values = HashMap::new();
+
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+
+        if current_section != service_name {
+            continue;
+        }
+
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+
+    values
+}
+
+fn password_from_pgpass(
+    host: Option<&str>,
+    port: u16,
+    dbname: &str,
+    username: &str,
+    hostaddr: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(path) = pgpass_path() else {
+        return Ok(None);
+    };
+
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(_) => return Ok(None),
+    };
+
+    let normalized_host = host
+        .or(hostaddr)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "localhost".to_string());
+    let normalized_port = port.to_string();
+
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let fields = parse_pgpass_line(line);
+        if fields.len() != 5 {
+            continue;
+        }
+
+        if pgpass_matches(&fields[0], &normalized_host)
+            && pgpass_matches(&fields[1], &normalized_port)
+            && pgpass_matches(&fields[2], dbname)
+            && pgpass_matches(&fields[3], username)
+        {
+            return Ok(Some(fields[4].clone()));
+        }
+    }
+
+    Ok(None)
+}
+
+fn pgpass_path() -> Option<PathBuf> {
+    if let Some(path) = env_var("PGPASSFILE") {
+        return Some(PathBuf::from(path));
+    }
+
+    let home = env::var("HOME").ok()?;
+    Some(Path::new(&home).join(".pgpass"))
+}
+
+fn parse_pgpass_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+
+        if ch == ':' {
+            fields.push(current);
+            current = String::new();
+            continue;
+        }
+
+        current.push(ch);
+    }
+
+    fields.push(current);
+    fields
+}
+
+fn pgpass_matches(pattern: &str, value: &str) -> bool {
+    pattern == "*" || pattern == value
 }
 
 pub fn load_schema_graph(client: &mut Client, schema: &str) -> Result<SchemaGraph> {
@@ -202,4 +555,35 @@ fn load_foreign_keys(client: &mut Client, schema: &str) -> Result<Vec<ForeignKey
     }
 
     Ok(edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_pgpass_line, parse_service_from_contents, pgpass_matches};
+
+    #[test]
+    fn parse_pgpass_line_handles_escaped_colons_and_backslashes() {
+        let fields = parse_pgpass_line(r"db\:host:5432:app:alice:pa\\ss\:word");
+        assert_eq!(
+            fields,
+            vec!["db:host", "5432", "app", "alice", r"pa\ss:word"]
+        );
+    }
+
+    #[test]
+    fn parse_service_from_contents_reads_selected_section() {
+        let service = parse_service_from_contents(
+            "[dev]\nhost=127.0.0.1\nport=5433\n[prod]\nhost=db.internal\n",
+            "prod",
+        );
+        assert_eq!(service.get("host").map(String::as_str), Some("db.internal"));
+        assert!(!service.contains_key("port"));
+    }
+
+    #[test]
+    fn pgpass_matches_supports_wildcards() {
+        assert!(pgpass_matches("*", "anything"));
+        assert!(pgpass_matches("5432", "5432"));
+        assert!(!pgpass_matches("5432", "5433"));
+    }
 }

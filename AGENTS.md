@@ -92,13 +92,15 @@ Useful single-test variants:
 
 DB connection inputs used by code:
 
-- Preferred: `--database-url <url>` or `DATABASE_URL`
-- Fallback env vars: `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`
+- psql-style flags: `-h/--host`, `-p/--port`, `-U/--username`, `-d/--dbname`, positional `[DBNAME] [USERNAME]`, `-w/--no-password`, `-W/--password`
+- psql-style env vars: `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGOPTIONS`, `PGAPPNAME`, `PGCONNECT_TIMEOUT`, `PGSERVICE`, `PGSERVICEFILE`, `PGPASSFILE`
+- Service/password files:
+  - service file from `PGSERVICEFILE` or `~/.pg_service.conf`
+  - password file from `PGPASSFILE` or `~/.pgpass`
 - Default fallback values when unset:
-  - host: `localhost`
   - port: `5432`
-  - user: `postgres`
-  - database: `postgres`
+  - user: shell user (`$USER`), fallback `postgres`
+  - database: same as resolved user
 
 ## Code Style Guidelines
 

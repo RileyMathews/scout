@@ -1,5 +1,5 @@
 use crate::model::{ForeignKeyEdge, SchemaGraph, TableRef, TableView};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy)]
