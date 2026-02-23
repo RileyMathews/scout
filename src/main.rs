@@ -34,6 +34,12 @@ struct Cli {
     #[arg(long, value_name = "TABLE")]
     dev_table: Option<String>,
 
+    #[arg(long, value_name = "TABLE")]
+    dev_join_path_from: Option<String>,
+
+    #[arg(long, value_name = "TABLE")]
+    dev_join_path_to: Option<String>,
+
     #[arg(long)]
     tui: bool,
 }
@@ -47,7 +53,11 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let has_dev_action = cli.dev_list_tables || cli.dev_fk_graph || cli.dev_table.is_some();
+    let has_dev_action = cli.dev_list_tables
+        || cli.dev_fk_graph
+        || cli.dev_table.is_some()
+        || cli.dev_join_path_from.is_some()
+        || cli.dev_join_path_to.is_some();
 
     let mut client = db::connect(cli.database_url.as_deref())?;
     let graph = db::load_schema_graph(&mut client, &cli.schema)?;

@@ -10,7 +10,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use std::io::{self, Stdout};
 
 pub fn run(graph: &SchemaGraph) -> Result<()> {
@@ -41,6 +41,7 @@ fn run_loop(
             match app.mode {
                 Mode::TablePicker => handle_picker_key(&mut app, graph, key),
                 Mode::Explorer => handle_explorer_key(&mut app, graph, key),
+                Mode::JoinPathResult => handle_join_path_result_key(&mut app, key),
             }
         }
     }
@@ -52,6 +53,7 @@ fn draw(frame: &mut ratatui::Frame, graph: &SchemaGraph, app: &App) {
     match app.mode {
         Mode::TablePicker => draw_picker(frame, graph, app),
         Mode::Explorer => draw_explorer(frame, graph, app),
+        Mode::JoinPathResult => draw_join_path_result(frame, app),
     }
 }
 
@@ -66,19 +68,33 @@ fn draw_picker(frame: &mut ratatui::Frame, graph: &SchemaGraph, app: &App) {
         ])
         .split(frame.area());
 
-    let title = Paragraph::new(format!(
-        "Scout - table picker (schema: {})",
-        app.schema_label(graph)
-    ))
-    .block(Block::default().borders(Borders::ALL).title("Home"));
+    let title_text = match app.join_pick_stage {
+        Some(JoinPickStage::From) => {
+            format!(
+                "Scout - select join source table (schema: {})",
+                app.schema_label(graph)
+            )
+        }
+        Some(JoinPickStage::To) => {
+            let from = app
+                .join_from
+                .as_ref()
+                .map(|t| t.display_name())
+                .unwrap_or_else(|| "(none)".to_string());
+            format!(
+                "Scout - select join destination table (from: {from}) (schema: {})",
+                app.schema_label(graph)
+            )
+        }
+        None => format!("Scout - table picker (schema: {})", app.schema_label(graph)),
+    };
+
+    let title =
+        Paragraph::new(title_text).block(Block::default().borders(Borders::ALL).title("Home"));
     frame.render_widget(title, chunks[0]);
 
-    let search_title = match app.picker_input_mode {
-        PickerInputMode::Insert => "Search [INSERT]",
-        PickerInputMode::Normal => "Search [NORMAL]",
-    };
     let search = Paragraph::new(app.query.as_str())
-        .block(Block::default().borders(Borders::ALL).title(search_title));
+        .block(Block::default().borders(Borders::ALL).title("Search"));
     frame.render_widget(search, chunks[1]);
 
     let filtered = app.filtered_table_indices(graph);
@@ -111,9 +127,10 @@ fn draw_picker(frame: &mut ratatui::Frame, graph: &SchemaGraph, app: &App) {
         .highlight_symbol("> ");
     frame.render_stateful_widget(list, chunks[2], &mut state);
 
-    let footer =
-        Paragraph::new("i insert | Esc normal | j/k move (normal) | Enter open | Ctrl+C quit")
-            .style(Style::default().fg(Color::DarkGray));
+    let footer = Paragraph::new(
+        "Type to search | Alt+J/K move | Alt+O select/open | Alt+P join path | Esc cancel join | Ctrl+C quit",
+    )
+    .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, chunks[3]);
 }
 
@@ -257,33 +274,140 @@ fn draw_explorer(frame: &mut ratatui::Frame, graph: &SchemaGraph, app: &App) {
     frame.render_widget(footer, rows[2]);
 }
 
+fn draw_join_path_result(frame: &mut ratatui::Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+
+    let title_text = match (&app.join_from, &app.join_to) {
+        (Some(from), Some(to)) => {
+            format!(
+                "Join path: {} -> {}",
+                from.display_name(),
+                to.display_name()
+            )
+        }
+        _ => "Join path".to_string(),
+    };
+    let title = Paragraph::new(title_text).block(Block::default().borders(Borders::ALL));
+    frame.render_widget(title, chunks[0]);
+
+    if let Some(paths) = &app.join_paths {
+        if paths.is_empty() {
+            let body = Paragraph::new("No join paths found using foreign keys.")
+                .block(Block::default().borders(Borders::ALL).title("Result"));
+            frame.render_widget(body, chunks[1]);
+        } else {
+            let max_visible = 6usize;
+            let visible_count = paths.len().min(max_visible);
+            let option_constraints: Vec<Constraint> = (0..visible_count)
+                .map(|_| Constraint::Ratio(1, visible_count as u32))
+                .collect();
+            let option_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints(option_constraints)
+                .split(chunks[1]);
+
+            for (idx, area) in option_chunks.iter().enumerate() {
+                let rendered = paths[idx]
+                    .iter()
+                    .map(|table| table.display_name())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+
+                let option_title = if idx + 1 == paths.len() || idx + 1 < visible_count {
+                    format!("Option {}", idx + 1)
+                } else {
+                    format!(
+                        "Option {} (showing first {} of {})",
+                        idx + 1,
+                        visible_count,
+                        paths.len()
+                    )
+                };
+
+                let option = Paragraph::new(rendered)
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::ALL).title(option_title));
+                frame.render_widget(option, *area);
+            }
+        }
+    } else {
+        let body = Paragraph::new("No join paths found using foreign keys.")
+            .block(Block::default().borders(Borders::ALL).title("Result"));
+        frame.render_widget(body, chunks[1]);
+    }
+
+    let footer = Paragraph::new(
+        "Enter new join path | Backspace pick destination again | Esc table picker | Ctrl+C quit",
+    )
+    .style(Style::default().fg(Color::DarkGray));
+    frame.render_widget(footer, chunks[2]);
+}
+
 fn handle_picker_key(app: &mut App, graph: &SchemaGraph, key: KeyEvent) {
-    match app.picker_input_mode {
-        PickerInputMode::Insert => match key.code {
-            KeyCode::Esc => app.picker_input_mode = PickerInputMode::Normal,
-            KeyCode::Backspace => {
-                app.query.pop();
+    if let Some(action) = picker_control_action(key) {
+        match action {
+            PickerAction::MoveDown => app.move_picker_selection(graph, 1),
+            PickerAction::MoveUp => app.move_picker_selection(graph, -1),
+            PickerAction::Open => select_picker_item(app, graph),
+            PickerAction::StartJoinPath => app.start_join_pick(),
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc => app.cancel_join_pick(),
+        KeyCode::Backspace => {
+            app.query.pop();
+            app.picker_selected = 0;
+        }
+        KeyCode::Up => app.move_picker_selection(graph, -1),
+        KeyCode::Down => app.move_picker_selection(graph, 1),
+        KeyCode::Char(c) => {
+            if !c.is_control() {
+                app.query.push(c);
                 app.picker_selected = 0;
             }
-            KeyCode::Up => app.move_picker_selection(graph, -1),
-            KeyCode::Down => app.move_picker_selection(graph, 1),
-            KeyCode::Enter => open_selected_table(app, graph),
-            KeyCode::Char(c) => {
-                if !c.is_control() {
-                    app.query.push(c);
-                    app.picker_selected = 0;
-                }
-            }
-            _ => {}
-        },
-        PickerInputMode::Normal => match key.code {
-            KeyCode::Esc => {}
-            KeyCode::Char('i') => app.picker_input_mode = PickerInputMode::Insert,
-            KeyCode::Char('j') | KeyCode::Down => app.move_picker_selection(graph, 1),
-            KeyCode::Char('k') | KeyCode::Up => app.move_picker_selection(graph, -1),
-            KeyCode::Enter => open_selected_table(app, graph),
-            _ => {}
-        },
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerAction {
+    MoveDown,
+    MoveUp,
+    Open,
+    StartJoinPath,
+}
+
+fn picker_control_action(key: KeyEvent) -> Option<PickerAction> {
+    match key.code {
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::ALT) => {
+            Some(PickerAction::MoveDown)
+        }
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::ALT) => {
+            Some(PickerAction::MoveUp)
+        }
+        KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::ALT) => Some(PickerAction::Open),
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::ALT) => {
+            Some(PickerAction::StartJoinPath)
+        }
+        _ => None,
+    }
+}
+
+fn select_picker_item(app: &mut App, graph: &SchemaGraph) {
+    if app.join_pick_stage.is_some() {
+        select_join_path_table(app, graph);
+    } else {
+        open_selected_table(app, graph);
     }
 }
 
@@ -300,6 +424,34 @@ fn open_selected_table(app: &mut App, graph: &SchemaGraph) {
     app.column_selected = 0;
     app.inbound_selected = 0;
     app.history.clear();
+    app.cancel_join_pick();
+}
+
+fn select_join_path_table(app: &mut App, graph: &SchemaGraph) {
+    let filtered = app.filtered_table_indices(graph);
+    if filtered.is_empty() {
+        return;
+    }
+
+    let idx = filtered[app.picker_selected.min(filtered.len().saturating_sub(1))];
+    let table = graph.tables[idx].id.clone();
+
+    match app.join_pick_stage {
+        Some(JoinPickStage::From) => {
+            app.join_from = Some(table);
+            app.join_to = None;
+            app.join_paths = None;
+            app.join_pick_stage = Some(JoinPickStage::To);
+            app.query.clear();
+            app.picker_selected = 0;
+        }
+        Some(JoinPickStage::To) => {
+            app.join_to = Some(table);
+            app.compute_join_path(graph);
+            app.mode = Mode::JoinPathResult;
+        }
+        None => {}
+    }
 }
 
 fn handle_explorer_key(app: &mut App, graph: &SchemaGraph, key: KeyEvent) {
@@ -369,6 +521,27 @@ fn handle_explorer_key(app: &mut App, graph: &SchemaGraph, key: KeyEvent) {
     }
 }
 
+fn handle_join_path_result_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            app.mode = Mode::TablePicker;
+            app.cancel_join_pick();
+        }
+        KeyCode::Backspace => {
+            app.mode = Mode::TablePicker;
+            app.join_pick_stage = Some(JoinPickStage::To);
+            app.join_paths = None;
+            app.query.clear();
+            app.picker_selected = 0;
+        }
+        KeyCode::Enter => {
+            app.mode = Mode::TablePicker;
+            app.start_join_pick();
+        }
+        _ => {}
+    }
+}
+
 fn first_fk_target_for_column(edges: &[ForeignKeyEdge], column_name: &str) -> Option<TableRef> {
     for edge in edges {
         if edge.from_columns.iter().any(|name| name == column_name) {
@@ -397,18 +570,19 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 enum Mode {
     TablePicker,
     Explorer,
+    JoinPathResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinPickStage {
+    From,
+    To,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusPane {
     Columns,
     Inbound,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PickerInputMode {
-    Insert,
-    Normal,
 }
 
 #[derive(Debug)]
@@ -421,7 +595,10 @@ struct App {
     column_selected: usize,
     inbound_selected: usize,
     history: Vec<TableRef>,
-    picker_input_mode: PickerInputMode,
+    join_pick_stage: Option<JoinPickStage>,
+    join_from: Option<TableRef>,
+    join_to: Option<TableRef>,
+    join_paths: Option<Vec<Vec<TableRef>>>,
 }
 
 impl App {
@@ -435,7 +612,10 @@ impl App {
             column_selected: 0,
             inbound_selected: 0,
             history: Vec::new(),
-            picker_input_mode: PickerInputMode::Insert,
+            join_pick_stage: None,
+            join_from: None,
+            join_to: None,
+            join_paths: None,
         }
     }
 
@@ -496,6 +676,30 @@ impl App {
         self.column_selected = 0;
         self.inbound_selected = 0;
         self.focus = FocusPane::Columns;
+    }
+
+    fn start_join_pick(&mut self) {
+        self.mode = Mode::TablePicker;
+        self.join_pick_stage = Some(JoinPickStage::From);
+        self.join_from = None;
+        self.join_to = None;
+        self.join_paths = None;
+        self.query.clear();
+        self.picker_selected = 0;
+    }
+
+    fn cancel_join_pick(&mut self) {
+        self.join_pick_stage = None;
+        self.join_from = None;
+        self.join_to = None;
+        self.join_paths = None;
+    }
+
+    fn compute_join_path(&mut self, graph: &SchemaGraph) {
+        self.join_paths = match (&self.join_from, &self.join_to) {
+            (Some(from), Some(to)) => graph.join_paths(from, to),
+            _ => None,
+        };
     }
 }
 
